@@ -1,0 +1,53 @@
+# Tests for the templates themselves: every change to a workflow is linted
+# with actionlint (which also runs shellcheck on `run:` blocks) and the
+# Kubernetes manifests are rendered with Kustomize.
+name: lint-workflows
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  actionlint:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: actionlint
+        run: |
+          pip install --quiet actionlint-py==1.7.12.25
+          actionlint -color
+
+  manifests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install kubeconform
+        env:
+          KUBECONFORM_VERSION: v0.6.7
+        run: |
+          curl -sSfL "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz" \
+            | tar -xz -C /usr/local/bin kubeconform
+
+      - name: Render and validate every overlay
+        run: |
+          # kustomize is preinstalled on GitHub-hosted Ubuntu runners.
+          # CRDs (Rollout, AnalysisTemplate, Application, ClusterPolicy) are
+          # validated against the community CRD schema catalog.
+          crds='https://raw.githubusercontent.com/datreeio/CRDs-catalog/main/{{.Group}}/{{.ResourceKind}}_{{.ResourceAPIVersion}}.json'
+          for overlay in examples/*/deploy/overlays/*/; do
+            echo "::group::$overlay"
+            kustomize build "$overlay" | kubeconform -strict -summary -schema-location default -schema-location "$crds" -
+            echo "::endgroup::"
+          done
+          kubeconform -strict -summary -schema-location default -schema-location "$crds" \
+            examples/*/deploy/argocd/ examples/policies/

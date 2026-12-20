@@ -1,0 +1,212 @@
+# Reusable workflow: build, scan, push, sign and attest a container image.
+#
+#   1. Build the image locally and scan it with Trivy. The pipeline stops here
+#      if the image has fixable findings at or above `fail-on-severity`.
+#   2. Push to GHCR (or another registry) only after the scan passes.
+#   3. Sign the pushed digest with cosign (keyless, via GitHub OIDC).
+#   4. Attach an SPDX SBOM and SLSA build provenance as attestations.
+#
+# Downstream jobs should deploy by DIGEST (outputs.image-ref), never by tag.
+name: reusable-container
+
+on:
+  workflow_call:
+    inputs:
+      context:
+        description: "Docker build context"
+        type: string
+        default: "."
+      dockerfile:
+        description: "Path to the Dockerfile (relative to repo root)"
+        type: string
+        default: "Dockerfile"
+      image-name:
+        description: "Image name without registry. Defaults to <owner>/<repo>."
+        type: string
+        default: ""
+      registry:
+        type: string
+        default: "ghcr.io"
+      push:
+        description: "Push, sign and attest. Set false for pull requests."
+        type: boolean
+        default: true
+      fail-on-severity:
+        type: string
+        default: "CRITICAL"
+      build-args:
+        description: "Newline-separated build args"
+        type: string
+        default: ""
+    secrets:
+      REGISTRY_USERNAME:
+        description: "Only needed for registries other than GHCR"
+        required: false
+      REGISTRY_PASSWORD:
+        required: false
+    outputs:
+      image:
+        description: "Fully qualified image name"
+        value: ${{ jobs.build.outputs.image }}
+      digest:
+        description: "Image digest (sha256:...)"
+        value: ${{ jobs.build.outputs.digest }}
+      image-ref:
+        description: "image@digest, the immutable reference to deploy"
+        value: ${{ jobs.build.outputs.image-ref }}
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build, scan, sign
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write        # push to GHCR
+      id-token: write        # keyless cosign signing + provenance
+      attestations: write    # GitHub artifact attestations
+      security-events: write # SARIF upload
+    outputs:
+      image: ${{ steps.name.outputs.image }}
+      digest: ${{ steps.push.outputs.digest }}
+      image-ref: ${{ steps.name.outputs.image }}@${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Resolve image name
+        id: name
+        env:
+          REGISTRY: ${{ inputs.registry }}
+          IMAGE_NAME: ${{ inputs.image-name || github.repository }}
+        run: echo "image=${REGISTRY}/$(echo "$IMAGE_NAME" | tr '[:upper:]' '[:lower:]')" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Image tags and labels
+        id: meta
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          images: ${{ steps.name.outputs.image }}
+          tags: |
+            type=sha,format=long
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+
+      # ---- Build once locally and scan before anything is pushed ----
+      - name: Build for scanning
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          build-args: ${{ inputs.build-args }}
+          load: true
+          push: false
+          tags: local/scan-target:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Trivy image report (SARIF)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: local/scan-target:${{ github.sha }}
+          format: sarif
+          output: trivy-image.sarif
+          severity: CRITICAL,HIGH,MEDIUM
+          exit-code: "0"
+
+      - name: Upload SARIF
+        if: always()
+        uses: github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678 # v4.39.7
+        with:
+          sarif_file: trivy-image.sarif
+          category: trivy-image
+
+      - name: Trivy image gate (fails on ${{ inputs.fail-on-severity }})
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          image-ref: local/scan-target:${{ github.sha }}
+          severity: ${{ inputs.fail-on-severity }}
+          ignore-unfixed: true
+          exit-code: "1"
+          skip-setup-trivy: true
+
+      # ---- Push, sign, attest (only on trusted events) ----
+      - name: Log in to registry
+        if: inputs.push
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ${{ inputs.registry }}
+          username: ${{ secrets.REGISTRY_USERNAME || github.actor }}
+          password: ${{ secrets.REGISTRY_PASSWORD || secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        id: push
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: ${{ inputs.context }}
+          file: ${{ inputs.dockerfile }}
+          build-args: ${{ inputs.build-args }}
+          push: ${{ inputs.push }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          provenance: false # provenance is attested separately below
+
+      - name: Install cosign
+        if: inputs.push
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
+
+      - name: Sign image (keyless)
+        if: inputs.push
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: cosign sign --yes "$REF"
+
+      - name: Generate SBOM
+        if: inputs.push
+        uses: anchore/sbom-action@cbc38865ddc58538a945a03d89c790e960422bf2 # v0.24.4
+        with:
+          image: ${{ steps.name.outputs.image }}@${{ steps.push.outputs.digest }}
+          format: spdx-json
+          output-file: sbom.spdx.json
+          upload-artifact: true
+
+      - name: Attest SBOM
+        if: inputs.push
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: cosign attest --yes --type spdxjson --predicate sbom.spdx.json "$REF"
+
+      - name: Attest build provenance
+        if: inputs.push
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-name: ${{ steps.name.outputs.image }}
+          subject-digest: ${{ steps.push.outputs.digest }}
+          push-to-registry: true
+
+      - name: Summary
+        if: inputs.push
+        env:
+          REF: ${{ steps.name.outputs.image }}@${{ steps.push.outputs.digest }}
+        run: |
+          {
+            echo "### Image published"
+            echo '```'
+            echo "$REF"
+            echo '```'
+            echo "Verify the signature. Keyless certificates name the workflow that signed,"
+            echo "which is this shared template, so one policy trusts every service built with it:"
+            echo '```'
+            echo "cosign verify $REF \\"
+            echo "  --certificate-identity-regexp '^https://github.com/[^/]+/platform-pipelines/\\.github/workflows/reusable-container\\.yml@' \\"
+            echo "  --certificate-oidc-issuer https://token.actions.githubusercontent.com"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

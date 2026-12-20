@@ -1,0 +1,26 @@
+# dev: one replica, promotes automatically once analysis passes.
+# The pipeline rewrites the `images` entry below with the new digest.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sample-app-dev
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: Rollout
+      name: sample-app
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 1
+  - target:
+      kind: PodDisruptionBudget
+      name: sample-app
+    patch: |-
+      - op: replace
+        path: /spec/minAvailable
+        value: 0
+images:
+  - name: sample-app
+    newName: ghcr.io/rrachpa/sample-app
+    newTag: main

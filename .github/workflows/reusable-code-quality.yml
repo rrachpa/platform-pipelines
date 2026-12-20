@@ -1,0 +1,71 @@
+# Reusable workflow: SonarQube / SonarCloud static analysis with a blocking
+# quality gate. Skips cleanly (with a notice) when no token is configured, so
+# teams can adopt the rest of the pipeline before Sonar is set up.
+name: reusable-code-quality
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        type: string
+        default: "."
+      project-key:
+        description: "Sonar project key. Defaults to <owner>_<repo>."
+        type: string
+        default: ""
+      organization:
+        description: "SonarCloud organization (leave empty for self-hosted SonarQube)"
+        type: string
+        default: ""
+      wait-for-quality-gate:
+        type: boolean
+        default: true
+    secrets:
+      SONAR_TOKEN:
+        required: false
+      SONAR_HOST_URL:
+        description: "Self-hosted SonarQube URL. Leave unset for SonarCloud."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  sonar:
+    name: SonarQube quality gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL || 'https://sonarcloud.io' }}
+    steps:
+      - name: Skip when no token is configured
+        if: env.SONAR_TOKEN == ''
+        run: echo "::notice::SONAR_TOKEN is not set; skipping static analysis."
+
+      - if: env.SONAR_TOKEN != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0 # full history for accurate new-code detection
+          persist-credentials: false
+
+      - if: env.SONAR_TOKEN != ''
+        name: Build scanner arguments
+        id: args
+        env:
+          PROJECT_KEY: ${{ inputs.project-key }}
+          ORG: ${{ inputs.organization }}
+          WAIT: ${{ inputs.wait-for-quality-gate }}
+          DEFAULT_KEY: ${{ github.repository_owner }}_${{ github.event.repository.name }}
+        run: |
+          args="-Dsonar.projectKey=${PROJECT_KEY:-$DEFAULT_KEY}"
+          if [ -n "$ORG" ]; then args="$args -Dsonar.organization=$ORG"; fi
+          if [ "$WAIT" = "true" ]; then args="$args -Dsonar.qualitygate.wait=true -Dsonar.qualitygate.timeout=300"; fi
+          echo "args=$args" >> "$GITHUB_OUTPUT"
+
+      - if: env.SONAR_TOKEN != ''
+        name: Sonar scan
+        uses: SonarSource/sonarqube-scan-action@df8fcbf68e4d0aa897a60b23717c13dec6bfe079 # v9.0.0
+        with:
+          projectBaseDir: ${{ inputs.working-directory }}
+          args: ${{ steps.args.outputs.args }}

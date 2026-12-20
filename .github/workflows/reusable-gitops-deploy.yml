@@ -1,0 +1,142 @@
+# Reusable workflow: promote an image to an environment the GitOps way.
+#
+# The pipeline never talks to the cluster. It updates the image digest in a
+# Kustomize overlay and commits it (or opens a pull request). Argo CD sees the
+# change in Git and rolls it out; Argo Rollouts handles blue-green promotion
+# and automated rollback inside the cluster.
+#
+# Use GitHub Environments (protection rules, required reviewers) to gate
+# production: pass `environment: production` and configure reviewers in
+# Settings > Environments.
+name: reusable-gitops-deploy
+
+on:
+  workflow_call:
+    inputs:
+      environment:
+        description: "GitHub Environment name (dev, staging, production...)"
+        type: string
+        required: true
+      image:
+        description: "Fully qualified image name, e.g. ghcr.io/acme/orders"
+        type: string
+        required: true
+      digest:
+        description: "Image digest to deploy (sha256:...)"
+        type: string
+        required: true
+      overlay-path:
+        description: "Path to the Kustomize overlay in the GitOps repository"
+        type: string
+        required: true
+      kustomize-image-name:
+        description: "The `images[].name` entry to update in kustomization.yaml"
+        type: string
+        required: true
+      gitops-repository:
+        description: "owner/repo that holds the manifests. Defaults to this repository."
+        type: string
+        default: ""
+      gitops-branch:
+        type: string
+        default: "main"
+      mode:
+        description: "commit = push directly; pull-request = open a PR for review"
+        type: string
+        default: "pull-request"
+    secrets:
+      GITOPS_TOKEN:
+        description: "Token with contents/pull-requests write on the GitOps repo. Not needed when it is this repository."
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  promote:
+    name: Promote to ${{ inputs.environment }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    # One promotion per environment at a time; never cancel a promotion midway.
+    concurrency:
+      group: gitops-${{ inputs.environment }}-${{ inputs.overlay-path }}
+      cancel-in-progress: false
+    environment:
+      name: ${{ inputs.environment }}
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Validate inputs
+        env:
+          DIGEST: ${{ inputs.digest }}
+          MODE: ${{ inputs.mode }}
+        run: |
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]] || { echo "::error::digest must look like sha256:<64 hex>"; exit 1; }
+          [[ "$MODE" == "commit" || "$MODE" == "pull-request" ]] || { echo "::error::mode must be commit or pull-request"; exit 1; }
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ inputs.gitops-repository || github.repository }}
+          ref: ${{ inputs.gitops-branch }}
+          token: ${{ secrets.GITOPS_TOKEN || github.token }}
+
+      - name: Update image digest in overlay
+        id: update
+        env:
+          OVERLAY: ${{ inputs.overlay-path }}
+          NAME: ${{ inputs.kustomize-image-name }}
+          IMAGE: ${{ inputs.image }}
+          DIGEST: ${{ inputs.digest }}
+        run: |
+          file="${OVERLAY}/kustomization.yaml"
+          [ -f "$file" ] || { echo "::error::$file not found"; exit 1; }
+          # yq (mikefarah v4) is preinstalled on GitHub-hosted Ubuntu runners.
+          NAME="$NAME" IMAGE="$IMAGE" DIGEST="$DIGEST" yq -i '
+            .images = ((.images // []) | map(select(.name != strenv(NAME)))) +
+                      [{"name": strenv(NAME), "newName": strenv(IMAGE), "digest": strenv(DIGEST)}]
+          ' "$file"
+          if git diff --quiet; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::${{ inputs.environment }} already runs ${DIGEST}; nothing to do."
+          else
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            git diff
+          fi
+
+      - name: Commit directly
+        if: steps.update.outputs.changed == 'true' && inputs.mode == 'commit'
+        env:
+          ENVIRONMENT: ${{ inputs.environment }}
+          DIGEST: ${{ inputs.digest }}
+          SOURCE_SHA: ${{ github.sha }}
+          BRANCH: ${{ inputs.gitops-branch }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -am "deploy(${ENVIRONMENT}): ${DIGEST:7:12} from ${SOURCE_SHA:0:7}"
+          for attempt in 1 2 3; do
+            git pull --rebase origin "$BRANCH" && git push origin "HEAD:${BRANCH}" && exit 0
+            echo "Push rejected, retrying ($attempt/3)"; sleep $((attempt * 5))
+          done
+          echo "::error::Could not push the promotion commit."; exit 1
+
+      - name: Open pull request
+        if: steps.update.outputs.changed == 'true' && inputs.mode == 'pull-request'
+        uses: peter-evans/create-pull-request@197560e40247a4a511e4a792e6dbcfbcabd37b03 # v8.1.4
+        with:
+          token: ${{ secrets.GITOPS_TOKEN || github.token }}
+          branch: deploy/${{ inputs.environment }}/${{ inputs.kustomize-image-name }}
+          base: ${{ inputs.gitops-branch }}
+          commit-message: "deploy(${{ inputs.environment }}): ${{ inputs.kustomize-image-name }} ${{ inputs.digest }}"
+          title: "Deploy ${{ inputs.kustomize-image-name }} to ${{ inputs.environment }}"
+          body: |
+            Promotes `${{ inputs.image }}@${{ inputs.digest }}` to **${{ inputs.environment }}**.
+
+            - Source commit: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+            - Pipeline run: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+
+            Merging this PR is the deployment: Argo CD syncs the overlay and Argo Rollouts
+            performs the blue-green switch after the pre-promotion analysis passes.
+          labels: deployment, ${{ inputs.environment }}
+          delete-branch: true

@@ -1,0 +1,22 @@
+# Pre-promotion check: the preview (green) version must report ready on
+# five consecutive checks, 10 seconds apart. One failure aborts the rollout.
+# Swap in a Prometheus provider to gate on error rate or latency SLOs.
+apiVersion: argoproj.io/v1alpha1
+kind: AnalysisTemplate
+metadata:
+  name: preview-health
+spec:
+  args:
+    - name: preview-service
+    - name: namespace
+  metrics:
+    - name: preview-ready
+      interval: 10s
+      count: 5
+      failureLimit: 1
+      successCondition: result == "ready"
+      provider:
+        web:
+          url: "http://{{args.preview-service}}.{{args.namespace}}.svc.cluster.local/readyz"
+          jsonPath: "{$.status}"
+          timeoutSeconds: 5

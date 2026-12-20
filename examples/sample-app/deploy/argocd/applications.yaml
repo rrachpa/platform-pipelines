@@ -1,0 +1,44 @@
+# Argo CD Applications for the sample service. Apply once:
+#   kubectl apply -n argocd -f examples/sample-app/deploy/argocd/applications.yaml
+# From then on, Git is the only way changes reach the cluster.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-app-dev
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/rrachpa/platform-pipelines.git
+    targetRevision: main
+    path: examples/sample-app/deploy/overlays/dev
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: sample-app-dev
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true # manual kubectl edits are reverted
+    syncOptions:
+      - CreateNamespace=true
+---
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: sample-app-prod
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/rrachpa/platform-pipelines.git
+    targetRevision: main
+    path: examples/sample-app/deploy/overlays/prod
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: sample-app-prod
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true

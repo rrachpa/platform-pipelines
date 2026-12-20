@@ -1,0 +1,101 @@
+# Example consumer: the sample service in examples/sample-app uses the shared
+# templates exactly the way any other service would. A service in another
+# repository replaces `./.github/workflows/` with
+# `rrachpa/platform-pipelines/.github/workflows/...@v1`.
+name: sample-app
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "examples/sample-app/**"
+      - "!examples/sample-app/deploy/**"
+      - ".github/workflows/**"
+  pull_request:
+    paths:
+      - "examples/sample-app/**"
+      - ".github/workflows/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sample-app-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    uses: ./.github/workflows/reusable-test.yml
+    with:
+      language: go
+      working-directory: examples/sample-app
+      coverage-threshold: 70
+
+  security:
+    uses: ./.github/workflows/reusable-security-scan.yml
+    permissions:
+      contents: read
+      security-events: write
+    with:
+      working-directory: examples/sample-app
+      fail-on-severity: CRITICAL
+    secrets:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+
+  quality:
+    uses: ./.github/workflows/reusable-code-quality.yml
+    with:
+      working-directory: examples/sample-app
+    secrets:
+      SONAR_TOKEN: ${{ secrets.SONAR_TOKEN }}
+      SONAR_HOST_URL: ${{ secrets.SONAR_HOST_URL }}
+
+  image:
+    needs: [test, security, quality]
+    uses: ./.github/workflows/reusable-container.yml
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+      attestations: write
+      security-events: write
+    with:
+      context: examples/sample-app
+      dockerfile: examples/sample-app/Dockerfile
+      image-name: ${{ github.repository_owner }}/sample-app
+      # Pull requests build and scan, but never publish.
+      push: ${{ github.event_name != 'pull_request' }}
+      build-args: |
+        VERSION=${{ github.sha }}
+
+  deploy-dev:
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: image
+    uses: ./.github/workflows/reusable-gitops-deploy.yml
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      environment: dev
+      image: ${{ needs.image.outputs.image }}
+      digest: ${{ needs.image.outputs.digest }}
+      overlay-path: examples/sample-app/deploy/overlays/dev
+      kustomize-image-name: sample-app
+      mode: commit
+
+  deploy-prod:
+    needs: [image, deploy-dev]
+    uses: ./.github/workflows/reusable-gitops-deploy.yml
+    permissions:
+      contents: write
+      pull-requests: write
+    with:
+      # Add required reviewers to the "production" environment in
+      # Settings > Environments to make this a manual approval step.
+      environment: production
+      image: ${{ needs.image.outputs.image }}
+      digest: ${{ needs.image.outputs.digest }}
+      overlay-path: examples/sample-app/deploy/overlays/prod
+      kustomize-image-name: sample-app
+      mode: pull-request

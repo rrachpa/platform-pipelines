@@ -1,0 +1,109 @@
+# Reusable workflow: source-level security gates.
+#
+#   - Trivy filesystem scan: vulnerable dependencies, leaked secrets and
+#     IaC/Dockerfile/Kubernetes misconfigurations.
+#   - Snyk dependency scan (optional, runs only when SNYK_TOKEN is provided).
+#
+# Findings at or above `fail-on-severity` fail the build. Everything is also
+# uploaded as SARIF so it shows up in the repository's Security tab.
+name: reusable-security-scan
+
+on:
+  workflow_call:
+    inputs:
+      working-directory:
+        type: string
+        default: "."
+      fail-on-severity:
+        description: "Comma-separated severities that fail the build"
+        type: string
+        default: "CRITICAL"
+      report-severity:
+        description: "Severities included in the SARIF report"
+        type: string
+        default: "CRITICAL,HIGH,MEDIUM"
+      upload-sarif:
+        description: "Upload results to GitHub code scanning (needs security-events: write)"
+        type: boolean
+        default: true
+    secrets:
+      SNYK_TOKEN:
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  trivy:
+    name: Trivy (deps, secrets, misconfig)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Trivy report (SARIF, never fails)
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: vuln,secret,misconfig
+          severity: ${{ inputs.report-severity }}
+          format: sarif
+          output: trivy-fs.sarif
+          exit-code: "0"
+
+      - name: Upload SARIF
+        if: inputs.upload-sarif && always()
+        uses: github/codeql-action/upload-sarif@faf3e3d1797bc5b1e86869552ce4a683cbc8d678 # v4.39.7
+        with:
+          sarif_file: trivy-fs.sarif
+          category: trivy-fs
+
+      - name: Trivy gate (fails on ${{ inputs.fail-on-severity }})
+        uses: aquasecurity/trivy-action@a9c7b0f06e461e9d4b4d1711f154ee024b8d7ab8 # v0.36.0
+        with:
+          scan-type: fs
+          scan-ref: ${{ inputs.working-directory }}
+          scanners: vuln,secret,misconfig
+          severity: ${{ inputs.fail-on-severity }}
+          ignore-unfixed: true
+          format: table
+          exit-code: "1"
+          skip-setup-trivy: true
+
+  snyk:
+    name: Snyk dependencies (optional)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      SNYK_TOKEN: ${{ secrets.SNYK_TOKEN }}
+    steps:
+      - name: Skip when no token is configured
+        if: env.SNYK_TOKEN == ''
+        run: echo "::notice::SNYK_TOKEN is not set; skipping Snyk. Trivy still gates dependencies."
+
+      - if: env.SNYK_TOKEN != ''
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - if: env.SNYK_TOKEN != ''
+        name: Snyk test
+        uses: snyk/actions/setup@9adf32b1121593767fc3c057af55b55db032dc04 # v1.0.0
+
+      - if: env.SNYK_TOKEN != ''
+        name: Run Snyk
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          FAIL_ON: ${{ inputs.fail-on-severity }}
+        run: |
+          # Snyk takes the lowest severity that should fail the build.
+          threshold="$(echo "$FAIL_ON" | tr ',' '\n' | tr '[:upper:]' '[:lower:]' | \
+            awk 'BEGIN{r["low"]=1;r["medium"]=2;r["high"]=3;r["critical"]=4;m=5}
+                 {if (r[$1] && r[$1]<m){m=r[$1];n=$1}} END{print (n?n:"critical")}')"
+          snyk test --all-projects --severity-threshold="$threshold"

@@ -1,0 +1,30 @@
+# Argo Rollouts points these selectors at the right ReplicaSet:
+#   active  -> the version users get
+#   preview -> the candidate version, before promotion
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app-active
+  labels:
+    app.kubernetes.io/name: sample-app
+spec:
+  selector:
+    app.kubernetes.io/name: sample-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sample-app-preview
+  labels:
+    app.kubernetes.io/name: sample-app
+spec:
+  selector:
+    app.kubernetes.io/name: sample-app
+  ports:
+    - name: http
+      port: 80
+      targetPort: http

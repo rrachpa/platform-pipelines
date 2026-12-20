@@ -1,0 +1,26 @@
+# prod: three replicas and manual promotion. After analysis passes, an
+# engineer promotes with `kubectl argo rollouts promote sample-app -n sample-app-prod`
+# (or from the Argo CD UI). The pipeline only ever opens a PR against this file.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: sample-app-prod
+resources:
+  - ../../base
+patches:
+  - target:
+      kind: Rollout
+      name: sample-app
+    patch: |-
+      - op: replace
+        path: /spec/replicas
+        value: 3
+      - op: replace
+        path: /spec/strategy/blueGreen/autoPromotionEnabled
+        value: false
+      - op: replace
+        path: /spec/strategy/blueGreen/scaleDownDelaySeconds
+        value: 300
+images:
+  - name: sample-app
+    newName: ghcr.io/rrachpa/sample-app
+    newTag: main

@@ -1,0 +1,147 @@
+# Reusable workflow: lint, unit tests and a coverage gate.
+#
+# Usage (from another repository):
+#   jobs:
+#     test:
+#       uses: rrachpa/platform-pipelines/.github/workflows/reusable-test.yml@v1
+#       with:
+#         language: go
+#         working-directory: .
+#         coverage-threshold: 70
+name: reusable-test
+
+on:
+  workflow_call:
+    inputs:
+      language:
+        description: "One of: go, python, node"
+        type: string
+        required: true
+      working-directory:
+        description: "Directory that contains the service"
+        type: string
+        default: "."
+      go-version-file:
+        description: "Path (relative to working-directory) of go.mod, used to pick the Go version"
+        type: string
+        default: "go.mod"
+      python-version:
+        type: string
+        default: "3.12"
+      node-version:
+        type: string
+        default: "22"
+      coverage-threshold:
+        description: "Minimum line coverage in percent. 0 disables the gate."
+        type: number
+        default: 70
+    outputs:
+      coverage:
+        description: "Measured line coverage in percent"
+        value: ${{ jobs.test.outputs.coverage }}
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Lint and test (${{ inputs.language }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    outputs:
+      coverage: ${{ steps.coverage.outputs.percent }}
+    defaults:
+      run:
+        working-directory: ${{ inputs.working-directory }}
+    steps:
+      - name: Validate inputs
+        run: |
+          case "${{ inputs.language }}" in
+            go|python|node) ;;
+            *) echo "::error::Unsupported language '${{ inputs.language }}'. Use go, python or node."; exit 1 ;;
+          esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # ---------- Go ----------
+      - if: inputs.language == 'go'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: ${{ inputs.working-directory }}/${{ inputs.go-version-file }}
+          cache-dependency-path: ${{ inputs.working-directory }}/go.sum
+
+      - if: inputs.language == 'go'
+        name: Go lint (gofmt, go vet)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "::error::These files are not gofmt-formatted:"; echo "$unformatted"; exit 1
+          fi
+          go vet ./...
+
+      - if: inputs.language == 'go'
+        name: Go test with race detector and coverage
+        run: |
+          go test -race -covermode=atomic -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -1 | awk '{gsub("%","",$3); print $3}' > coverage.txt
+
+      # ---------- Python ----------
+      - if: inputs.language == 'python'
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+          cache: pip
+
+      - if: inputs.language == 'python'
+        name: Python lint and test
+        run: |
+          python -m pip install --upgrade pip
+          if [ -f requirements.txt ]; then pip install -r requirements.txt; fi
+          pip install ruff pytest pytest-cov
+          ruff check .
+          pytest --cov=. --cov-report=term --cov-report=xml:coverage.xml
+          python -c "import xml.etree.ElementTree as e; print(round(float(e.parse('coverage.xml').getroot().get('line-rate'))*100,1))" > coverage.txt
+
+      # ---------- Node ----------
+      - if: inputs.language == 'node'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: ${{ inputs.node-version }}
+          cache: npm
+          cache-dependency-path: ${{ inputs.working-directory }}/package-lock.json
+
+      - if: inputs.language == 'node'
+        name: Node lint and test
+        run: |
+          npm ci
+          npm run lint --if-present
+          npx --yes c8 --reporter=text-summary --reporter=json-summary npm test
+          node -e "console.log(require('./coverage/coverage-summary.json').total.lines.pct)" > coverage.txt
+
+      # ---------- Shared coverage gate ----------
+      - name: Coverage gate
+        id: coverage
+        env:
+          THRESHOLD: ${{ inputs.coverage-threshold }}
+        run: |
+          percent="$(cat coverage.txt)"
+          echo "percent=${percent}" >> "$GITHUB_OUTPUT"
+          echo "### Coverage: ${percent}% (threshold ${THRESHOLD}%)" >> "$GITHUB_STEP_SUMMARY"
+          if awk -v p="$percent" -v t="$THRESHOLD" 'BEGIN { exit !(t > 0 && p < t) }'; then
+            echo "::error::Coverage ${percent}% is below the ${THRESHOLD}% threshold."
+            exit 1
+          fi
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: coverage-${{ github.job }}-${{ inputs.language }}
+          path: |
+            ${{ inputs.working-directory }}/coverage.out
+            ${{ inputs.working-directory }}/coverage.xml
+            ${{ inputs.working-directory }}/coverage/
+          if-no-files-found: ignore
+          retention-days: 14
