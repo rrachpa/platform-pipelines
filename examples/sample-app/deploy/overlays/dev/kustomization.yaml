@@ -23,4 +23,4 @@ patches:
 images:
   - name: sample-app
     newName: ghcr.io/rrachpa/sample-app
-    newTag: main
+    digest: sha256:2c43af66687047e8deeebaaba2da527c98842ce5edeaf1ed820e7a91e28aec07
