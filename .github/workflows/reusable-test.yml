@@ -55,6 +55,7 @@ jobs:
         working-directory: ${{ inputs.working-directory }}
     steps:
       - name: Validate inputs
+        working-directory: .
         run: |
           case "${{ inputs.language }}" in
             go|python|node) ;;
